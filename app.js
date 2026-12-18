@@ -136,6 +136,21 @@ $('selCol').onchange = async e => { prefs.col = +e.target.value; await savePrefs
 $('selBc').onchange = async e => { prefs.bc = +e.target.value; await savePrefs(); };
 $('selType').onchange = async e => { prefs.type = e.target.value; await savePrefs(); };
 
+/* ---------- размер рамки (хранится на этом телефоне) ---------- */
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, +v || lo));
+function applyFrame() {
+  const w = clamp(prefs.fw ?? 88, 30, 96), h = clamp(prefs.fh ?? 90, 40, 220);
+  $('cam').style.setProperty('--fw', w + '%'); $('cam').style.setProperty('--fh', h + 'px');
+  $('rngW').value = w; $('rngH').value = h;
+  $('outW').textContent = w + '%'; $('outH').textContent = h;
+}
+for (const [id, key] of [['rngW', 'fw'], ['rngH', 'fh']]) {
+  $(id).oninput = e => { prefs[key] = +e.target.value; applyFrame(); $('dlg').classList.add('peek'); };
+  $(id).onchange = async () => { $('dlg').classList.remove('peek'); await savePrefs(); };
+  for (const ev of ['pointerup', 'pointercancel', 'blur']) $(id).addEventListener(ev, () => $('dlg').classList.remove('peek'));
+}
+$('btnSizeReset').onclick = async () => { prefs.fw = 88; prefs.fh = 90; applyFrame(); await savePrefs(); };
+
 function setStatus(t) { $('status').textContent = t; }
 
 /* ---------- штрихкод ---------- */
@@ -415,6 +430,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     if (p) prefs = Object.assign(prefs, p);
     if (t) { table = t; buildIndex(); setStatus(`Таблица: ${t.name} (${t.rows.length} строк). Включите камеру.`); }
   } catch (e) { console.error(e); }
+  applyFrame();
   if (!table) downloadBase();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.error);
 })();
