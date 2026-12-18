@@ -247,7 +247,43 @@ $('btnManual').onclick = manualSearch;
 $('manual').addEventListener('keydown', e => { if (e.key === 'Enter') manualSearch(); });
 function manualSearch() {
   const q = norm($('manual').value); if (!q) return;
-  if (!lookupExact(q)) showNotFound(q, similarKeys(alnum(q)));
+  $('manual').blur();
+  if (!table) { setStatus('Сначала загрузите базу.'); return; }
+  const russian = /[а-яё]/i.test(q);                 // русские буквы — значит это название
+  if (!russian && lookupExact(q)) return;
+  const found = searchByName(q);
+  if (found.length === 1) showResult(found[0], table.rows[found[0]][0]);
+  else if (found.length) showNames(q, found);
+  else showNotFound(q, russian ? [] : similarKeys(alnum(q)));
+}
+
+/* ---------- поиск по наименованию ---------- */
+const fold = s => norm(s).toLowerCase().replace(/ё/g, 'е');
+function searchByName(q) {
+  const col = table.headers.findIndex(h => /наимен|назван/i.test(h));
+  const words = fold(q).split(/\s+/).filter(Boolean);
+  if (col < 0 || words.join('').length < 2) return [];
+  const full = words.join(' '), head = [], rest = [], seen = new Set();
+  table.rows.forEach((row, i) => {
+    const name = fold(row[col]);
+    if (!words.every(w => name.includes(w))) return;
+    const same = row.slice(0, 3).join('|'); if (seen.has(same)) return; seen.add(same);
+    (name.includes(full) ? head : rest).push(i);     // сначала совпадения всей фразой
+  });
+  return head.concat(rest);
+}
+function showNames(q, found) {
+  const nameCol = table.headers.findIndex(h => /наимен|назван/i.test(h));
+  const artCol = table.headers.findIndex(h => /артикул/i.test(h));
+  const max = 100;
+  $('sheet').innerHTML = `<div class="sub">По запросу «${esc(q)}» найдено: ${found.length}${found.length > max ? `, показаны первые ${max}. Добавьте слово, чтобы сузить поиск.` : ''}</div>
+    <div class="list">${found.slice(0, max).map(i => `<button data-i="${i}">${esc(table.rows[i][nameCol])}<small>${esc(artCol >= 0 ? table.rows[i][artCol] : '')}</small></button>`).join('')}</div>
+    <div class="row" style="margin-top:12px"><button id="btnClose">Закрыть</button></div>`;
+  openSheet();
+  $('sheet').querySelectorAll('button[data-i]').forEach(b => b.onclick = () => {
+    const i = +b.dataset.i; showResult(i, table.rows[i][artCol >= 0 ? artCol : 0]);
+  });
+  $('btnClose').onclick = closeSheet;
 }
 
 /* ---------- камера ---------- */
