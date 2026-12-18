@@ -1,4 +1,4 @@
-const CACHE = 'scanner-v2';
+const CACHE = 'scanner-v3';
 const FILES = ['./', 'index.html', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-180.png',
   'xlsx.full.min.js', 'JsBarcode.all.min.js', 'tesseract.min.js', 'worker.min.js',
   'tesseract-core-lstm.wasm.js', 'tesseract-core-simd-lstm.wasm.js', 'eng.traineddata.gz'];

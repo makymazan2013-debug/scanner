@@ -29,8 +29,12 @@
   #frame { position:absolute; left:6%; right:6%; top:50%; height:90px; transform:translateY(-50%);
     border:3px solid var(--acc); border-radius:10px; box-shadow:0 0 0 100vmax rgba(0,0,0,.45); pointer-events:none; }
   #frame.hit { border-color:#fff; }
-  #seen { position:absolute; left:0; right:0; top:calc(50% + 62px); text-align:center; font-size:20px;
-    font-weight:600; letter-spacing:1px; text-shadow:0 1px 3px #000; }
+  #seen { position:absolute; left:50%; bottom:calc(50% + 56px); transform:translateX(-50%); max-width:94%;
+    padding:6px 16px; border-radius:12px; background:rgba(0,0,0,.8); font-size:30px; font-weight:700; letter-spacing:2px;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; pointer-events:none; }
+  #seen:empty { display:none; }
+  #seen.ok { color:var(--acc); }
+  #seen.no { color:var(--warn); }
   #camMsg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center;
     padding:24px; color:var(--muted); }
   #bar { display:flex; flex-direction:column; gap:8px; padding:10px 12px calc(10px + env(safe-area-inset-bottom)); background:var(--bg); }

@@ -295,21 +295,28 @@ function candidatesFrom(text) {
   return [...out];
 }
 
+function showSeen(text, known) {
+  const el = $('seen');
+  el.textContent = text || (scanning ? '…' : '');
+  el.className = !text || !table ? '' : known ? 'ok' : 'no';
+}
+
 let lastKey = '', lastMiss = '', missCount = 0;
 async function loop() {
   while (scanning) {
-    if (sheetOpen || !table || !worker) { await sleep(300); continue; }
+    if (sheetOpen || !worker) { await sleep(300); continue; }
     const c = grabFrame(); if (!c) { await sleep(300); continue; }
     try {
       const { data } = await worker.recognize(c);
       const cands = candidatesFrom(data.text || '');
-      $('seen').textContent = cands[0] || '';
+      const known = cands.find(k => index.has(k) || index.has(stripZeros(k)));
+      showSeen(known || cands[0] || alnum(data.text), !!known);
       let found = false;
       for (const cand of cands) {
         if (cand === lastKey) { found = true; break; }
         if (index.has(cand) || index.has(stripZeros(cand))) { lastKey = cand; lookupExact(cand); found = true; break; }
       }
-      if (!found && cands[0]) {
+      if (!found && table && cands[0]) {
         // стабильно читается число, которого нет в таблице → покажем похожие
         if (cands[0] === lastMiss) { if (++missCount >= 3) { missCount = 0; lastMiss = ''; showNotFound(cands[0], similarKeys(cands[0])); } }
         else { lastMiss = cands[0]; missCount = 1; }
