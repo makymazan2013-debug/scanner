@@ -35,21 +35,25 @@ let index = new Map();                              // ключ -> [номер �
 
 const norm = v => String(v ?? '').trim();
 const digitsOnly = v => norm(v).replace(/\D+/g, '');
-const alnum = v => norm(v).toUpperCase().replace(/[^0-9A-Z]/g, '');
+const alnum = v => norm(v).toUpperCase().replace(/Ё/g, 'Е').replace(/[^0-9A-ZА-Я]/g, '');
+// то же, но слеш, точка и тире сохраняются
+const clean = v => norm(v).toUpperCase().replace(/Ё/g, 'Е').replace(/[‐-―−]/g, '-').replace(/\\/g, '/')
+  .replace(/[^0-9A-ZА-Я./-]/g, '').replace(/^[./-]+|[./-]+$/g, '');
+let exact = new Map();                              // ключ со знаками -> [номер строки]
 const stripZeros = s => s.replace(/^0+(?=\d)/, '');
 
 function buildIndex() {
-  index = new Map();
+  index = new Map(); exact = new Map(); foldedNames = null;
   if (!table) return;
-  const add = (k, i) => {
+  const add = (k, i, map = index) => {
     if (!k) return;
-    const a = index.get(k); if (a) { if (!a.includes(i)) a.push(i); } else index.set(k, [i]);
+    const a = map.get(k); if (a) { if (!a.includes(i)) a.push(i); } else map.set(k, [i]);
   };
   table.rows.forEach((row, i) => {
     const cols = prefs.col >= 0 ? [prefs.col] : [...row.keys()].filter(c => !/наимен|назван/i.test(table.headers[c]));
     for (const raw of cols.flatMap(c => norm(row[c]).split(/[,;]+/).map(norm))) {
       if (!raw) continue;
-      add(raw, i);
+      add(clean(raw), i, exact);
       const d = alnum(raw);
       if (d.length >= 3) { add(d, i); add(stripZeros(d), i); }
     }
@@ -232,18 +236,19 @@ function beep() {
 }
 
 /* ---------- поиск ---------- */
-function lookupExact(key) {
-  key = alnum(key);
-  if (!table) { setStatus('Сначала загрузите Excel («Таблица»).'); return false; }
-  const rows = index.get(key) || index.get(stripZeros(key));
+const findRows = q => exact.get(clean(q)) || index.get(alnum(q)) || index.get(stripZeros(alnum(q)));
+function lookupExact(q) {
+  if (!table) { setStatus('Сначала загрузите базу.'); return false; }
+  const rows = findRows(q);                  // сначала со знаками / . -, потом без них
   if (!rows) return false;
+  const key = clean(q);
   rows.length === 1 ? showResult(rows[0], key) : showMany(key, rows);
   return true;
 }
 function similarKeys(cand, max = 5) {
   const out = [];
   for (const k of index.keys()) {
-    if (k.length < 4 || Math.abs(k.length - cand.length) > 1 || !/^[0-9A-Z]+$/.test(k)) continue;
+    if (k.length < 4 || Math.abs(k.length - cand.length) > 1 || !/^[0-9A-ZА-Я]+$/.test(k)) continue;
     if (editDist1(k, cand)) { out.push(k); if (out.length >= max) break; }
   }
   return out;
@@ -264,12 +269,11 @@ function manualSearch() {
   const q = norm($('manual').value); if (!q) return;
   $('manual').blur();
   if (!table) { setStatus('Сначала загрузите базу.'); return; }
-  const russian = /[а-яё]/i.test(q);                 // русские буквы — значит это название
-  if (!russian && lookupExact(q)) return;
+  if (mode === 'art' && lookupExact(q)) return;
   const found = searchByName(q);
   if (found.length === 1) showResult(found[0], table.rows[found[0]][0]);
   else if (found.length) showNames(q, found);
-  else showNotFound(q, russian ? [] : similarKeys(alnum(q)));
+  else showNotFound(q, mode === 'art' && !/\s/.test(q) ? similarKeys(alnum(q)) : []);
 }
 
 /* ---------- поиск по наименованию ---------- */
@@ -323,7 +327,6 @@ async function startCamera() {
   // непрерывная автофокусировка и фонарик, если поддерживаются
   const caps = track.getCapabilities ? track.getCapabilities() : {};
   if (caps.focusMode?.includes?.('continuous')) track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
-  if (caps.torch) $('btnTorch').classList.remove('hide');
   $('btnCam').textContent = 'Остановить камеру';
   scanning = true; loadOcr().then(loop);
 }
@@ -331,14 +334,9 @@ function stopCamera() {
   scanning = false;
   stream?.getTracks().forEach(t => t.stop()); stream = null; track = null; video.srcObject = null;
   $('camMsg').classList.remove('hide'); $('camMsg').textContent = 'Камера выключена';
-  $('btnCam').textContent = 'Включить камеру'; $('btnTorch').classList.add('hide'); $('seen').textContent = '';
+  $('btnCam').textContent = 'Включить камеру'; $('seen').textContent = '';
 }
 $('btnCam').onclick = () => stream ? stopCamera() : startCamera();
-let torchOn = false;
-$('btnTorch').onclick = async () => {
-  torchOn = !torchOn;
-  try { await track.applyConstraints({ advanced: [{ torch: torchOn }] }); } catch (_) { torchOn = false; }
-};
 
 /* ---------- распознавание ---------- */
 let worker = null, workerP = null;
@@ -382,39 +380,85 @@ function grabFrame() {
 
 function candidatesFrom(text) {
   const out = new Set();
-  const lines = text.split(/\n+/);
-  for (const ln of lines) {
-    const all = alnum(ln);
-    if (all.length >= 4) out.add(all);
-    (ln.match(/[A-Za-z0-9][A-Za-z0-9\-\/.]{3,}/g) || []).forEach(x => { const a = alnum(x); if (a.length >= 4) out.add(a); });
-  }
+  const push = x => { const c = clean(x); if (alnum(c).length >= 4) out.add(c); };
+  for (const ln of text.split(/\n+/)) { push(ln); ln.split(/\s+/).forEach(push); }
   return [...out];
 }
 
-function showSeen(text, known) {
-  const el = $('seen');
-  el.textContent = text || (scanning ? '…' : '');
-  el.className = !text || !table ? '' : known ? 'ok' : 'no';
+/* ---------- режим «по названию» ---------- */
+let mode = 'art', nameWorkerP = null, nameWorker = null, foldedNames = null;
+// похожие латинские и русские буквы считаем одинаковыми (распознавание их путает)
+const LOOK = { a: 'а', b: 'в', c: 'с', e: 'е', h: 'н', k: 'к', m: 'м', o: 'о', p: 'р', t: 'т', x: 'х', y: 'у' };
+const look = s => fold(s).replace(/[abcehkmoptxy]/g, c => LOOK[c]);
+const nameCol = () => table.headers.findIndex(h => /наимен|назван/i.test(h));
+function matchScanned(text) {
+  const words = [...new Set(look(text).split(/[^0-9a-zа-я./-]+/).map(w => w.replace(/^[./-]+|[./-]+$/g, '')).filter(w => w.length >= 3))];
+  const col = nameCol(); if (col < 0 || !words.length) return [];
+  foldedNames = foldedNames || table.rows.map(r => look(r[col]));
+  const need = Math.max(Math.min(2, words.length), Math.ceil(words.length * 0.6));
+  if (words.length === 1 && words[0].length < 5) return [];
+  const hits = [];
+  foldedNames.forEach((name, i) => {
+    let n = 0; for (const w of words) if (name.includes(w)) n++;
+    if (n >= need) hits.push([n, i]);
+  });
+  return hits.sort((a, b) => b[0] - a[0] || a[1] - b[1]).slice(0, 100).map(h => h[1]);
+}
+function loadNameOcr() {
+  if (nameWorkerP) return nameWorkerP;
+  setStatus('Загрузка распознавания русского текста…');
+  const base = new URL('./', location.href).href;
+  nameWorkerP = Tesseract.createWorker(['rus', 'eng'], 1, {
+    workerPath: base + 'worker.min.js', corePath: base, langPath: base, gzip: true, workerBlobURL: false
+  }).then(async w => {
+    await w.setParameters({ tessedit_pageseg_mode: '6', user_defined_dpi: '300' });
+    nameWorker = w; if (mode === 'name') setStatus('Наведите рамку на название товара.'); return w;
+  }).catch(e => { nameWorkerP = null; setStatus('Ошибка загрузки распознавания: ' + e.message); });
+  return nameWorkerP;
+}
+function setMode(m) {
+  mode = m; lastKey = ''; lastMiss = '';
+  showSeen('', false);
+  $('btnMode').textContent = m === 'name' ? '🔢 По артикулу' : '🔤 По названию';
+  $('manual').placeholder = m === 'name' ? 'Наименование товара' : 'Артикул, код или название';
+  if (m === 'name') { loadNameOcr(); if (nameWorker) setStatus('Наведите рамку на название товара.'); }
+  else setStatus('Наведите рамку на артикул (цифры/буквы).');
+}
+$('btnMode').onclick = () => setMode(mode === 'art' ? 'name' : 'art');
+
+async function scanName(c) {
+  const { data } = await nameWorker.recognize(c);
+  if (mode !== 'name' || sheetOpen || !scanning) return;
+  const text = data.text.replace(/\s+/g, ' ').trim();
+  const found = table ? matchScanned(text) : [];
+  showSeen(text.slice(0, 40), found.length > 0);
+  if (!found.length) { lastMiss = ''; return; }
+  const top = 'name:' + found[0];
+  if (top === lastKey) return;
+  if (top !== lastMiss) { lastMiss = top; return; }     // ждём два одинаковых кадра подряд
+  lastKey = top; showNames(text.slice(0, 60), found);
 }
 
 let lastKey = '', lastMiss = '', missCount = 0;
 async function loop() {
   while (scanning) {
-    if (sheetOpen || !worker) { await sleep(300); continue; }
+    if (sheetOpen || !(mode === 'name' ? nameWorker : worker)) { await sleep(300); continue; }
     const c = grabFrame(); if (!c) { await sleep(300); continue; }
     try {
+      if (mode === 'name') { await scanName(c); await sleep(150); continue; }
       const { data } = await worker.recognize(c);
       const cands = candidatesFrom(data.text || '');
-      const known = cands.find(k => index.has(k) || index.has(stripZeros(k)));
-      showSeen(known || cands[0] || alnum(data.text), !!known);
+      if (mode !== 'art') continue;
+      const known = cands.find(findRows);
+      showSeen(known || cands[0] || clean(data.text), !!known);
       let found = false;
       for (const cand of cands) {
         if (cand === lastKey) { found = true; break; }
-        if (index.has(cand) || index.has(stripZeros(cand))) { lastKey = cand; lookupExact(cand); found = true; break; }
+        if (findRows(cand)) { lastKey = cand; lookupExact(cand); found = true; break; }
       }
       if (!found && table && cands[0]) {
         // стабильно читается число, которого нет в таблице → покажем похожие
-        if (cands[0] === lastMiss) { if (++missCount >= 3) { missCount = 0; lastMiss = ''; showNotFound(cands[0], similarKeys(cands[0])); } }
+        if (cands[0] === lastMiss) { if (++missCount >= 3) { missCount = 0; lastMiss = ''; showNotFound(cands[0], similarKeys(alnum(cands[0]))); } }
         else { lastMiss = cands[0]; missCount = 1; }
       }
     } catch (e) { console.error(e); }
