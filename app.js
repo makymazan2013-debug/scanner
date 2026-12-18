@@ -222,8 +222,15 @@ function showNotFound(seen, similar) {
   $('sheet').querySelectorAll('button[data-k]').forEach(b => b.onclick = () => lookupExact(b.dataset.k));
   $('btnClose').onclick = closeSheet;
 }
-function openSheet() { sheetOpen = true; $('sheet').classList.add('open'); $('sheet').scrollTop = 0; beep(); if (navigator.vibrate) navigator.vibrate(60); }
-function closeSheet() { sheetOpen = false; $('sheet').classList.remove('open'); lastKey = ''; }
+let pauseUntil = 0;       // после закрытия камера ждёт, чтобы окно не выскочило снова сразу
+function addCloseX() {
+  const x = document.createElement('button');
+  x.id = 'btnX'; x.type = 'button'; x.textContent = '✕'; x.setAttribute('aria-label', 'Закрыть');
+  x.onclick = closeSheet;
+  $('sheet').prepend(x);
+}
+function openSheet() { addCloseX(); sheetOpen = true; $('sheet').classList.add('open'); $('sheet').scrollTop = 0; beep(); if (navigator.vibrate) navigator.vibrate(60); }
+function closeSheet() { pauseUntil = Date.now() + 2500; sheetOpen = false; $('sheet').classList.remove('open'); lastKey = ''; }
 
 let actx;
 function beep() {
@@ -448,7 +455,7 @@ function showSeen(text, known) {
 let lastKey = '', lastMiss = '', missCount = 0;
 async function loop() {
   while (scanning) {
-    if (sheetOpen || !(mode === 'name' ? nameWorker : worker)) { await sleep(300); continue; }
+    if (sheetOpen || Date.now() < pauseUntil || !(mode === 'name' ? nameWorker : worker)) { await sleep(300); continue; }
     const c = grabFrame(); if (!c) { await sleep(300); continue; }
     try {
       if (mode === 'name') { await scanName(c); await sleep(150); continue; }
