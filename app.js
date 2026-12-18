@@ -82,7 +82,7 @@ async function decrypt(bytes, pass) {
 }
 let baseBusy = false;
 async function downloadBase() {
-  if (baseBusy) return;
+  if (baseBusy || locked) return;
   baseBusy = true; $('btnBase').disabled = true;
   try {
     setStatus('Скачиваю базу…');
@@ -467,6 +467,52 @@ async function loop() {
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+/* ---------- удалённая остановка (status.json на сайте) ---------- */
+const OFFLINE_DAYS = 14;          // столько приложение работает без связи с сайтом
+let locked = false, checking = null;
+
+async function lock(text, wipe) {
+  locked = true;
+  stopCamera(); closeSheet(); if ($('dlg').open) $('dlg').close();
+  let el = $('lock');
+  if (!el) {
+    el = document.createElement('div'); el.id = 'lock';
+    el.style.cssText = 'position:fixed;inset:0;z-index:100;background:#111827;color:#fff;display:flex;flex-direction:column;gap:16px;align-items:center;justify-content:center;text-align:center;padding:32px;font-size:18px';
+    el.innerHTML = '<div></div><button>Проверить снова</button>';
+    el.lastChild.onclick = () => checkStatus();
+    document.body.appendChild(el);
+  }
+  el.firstChild.textContent = text;
+  $('app').inert = true;
+  if (wipe) { table = null; index = new Map(); exact = new Map(); foldedNames = null; $('sheet').innerHTML = ''; await DB.set('table', null); }
+}
+function unlock() {
+  locked = false; $('lock')?.remove(); $('app').inert = false;
+  if (!table) downloadBase();
+}
+function checkStatus() {
+  checking = checking || (async () => {
+    let lic = (await DB.get('license')) || {};
+    try {
+      const ctl = new AbortController(); setTimeout(() => ctl.abort(), 8000);
+      const res = await fetch('status.json?t=' + Date.now(), { cache: 'no-store', signal: ctl.signal });
+      if (!res.ok) throw new Error(res.status);
+      const st = await res.json();
+      lic = { ok: Date.now(), stopped: st.active !== true, message: st.message };
+      await DB.set('license', lic);
+    } catch (_) { /* нет связи — решаем по последней проверке */ }
+    const age = Date.now() - (lic.ok || 0);
+    if (lic.stopped) await lock(lic.message || 'Проект остановлен.', true);
+    else if (!lic.ok || age > OFFLINE_DAYS * 864e5 || age < -36e5)     // срок вышел или переведены часы
+      await lock('Подключитесь к интернету, чтобы продолжить работу.', false);
+    else if (locked) unlock();
+  })().finally(() => { checking = null; });
+  return checking;
+}
+setInterval(checkStatus, 5 * 60 * 1000);
+window.addEventListener('online', checkStatus);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkStatus(); });
+
 /* ---------- запуск ---------- */
 (async function init() {
   try {
@@ -475,6 +521,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     if (t) { table = t; buildIndex(); setStatus(`Таблица: ${t.name} (${t.rows.length} строк). Включите камеру.`); }
   } catch (e) { console.error(e); }
   applyFrame();
+  await checkStatus();
   if (!table) downloadBase();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.error);
 })();
