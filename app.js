@@ -439,6 +439,12 @@ async function scanName(c) {
   lastKey = top; showNames(text.slice(0, 60), found);
 }
 
+function showSeen(text, known) {
+  const el = $('seen');
+  el.textContent = text || (scanning ? '…' : '');
+  el.className = !text || !table ? '' : known ? 'ok' : 'no';
+}
+
 let lastKey = '', lastMiss = '', missCount = 0;
 async function loop() {
   while (scanning) {
