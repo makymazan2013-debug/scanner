@@ -1,0 +1,331 @@
+'use strict';
+const $ = id => document.getElementById(id);
+
+/* ---------- хранилище (IndexedDB) ---------- */
+const DB = {
+  open() {
+    return new Promise((res, rej) => {
+      const r = indexedDB.open('scanner', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+  },
+  async get(k) {
+    const db = await this.open();
+    return new Promise((res, rej) => {
+      const q = db.transaction('kv').objectStore('kv').get(k);
+      q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
+    });
+  },
+  async set(k, v) {
+    const db = await this.open();
+    return new Promise((res, rej) => {
+      const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k);
+      t.oncomplete = () => res(); t.onerror = () => rej(t.error);
+    });
+  }
+};
+
+/* ---------- данные ---------- */
+// table = { name, headers:[...], rows:[[...]] }
+let table = null;
+let prefs = { col: -1, type: 'CODE128', bc: -1 };   // -1: «любая» / «артикул»
+let index = new Map();                              // ключ -> [номер строки]
+
+const norm = v => String(v ?? '').trim();
+const digitsOnly = v => norm(v).replace(/\D+/g, '');
+const alnum = v => norm(v).toUpperCase().replace(/[^0-9A-Z]/g, '');
+const stripZeros = s => s.replace(/^0+(?=\d)/, '');
+
+function buildIndex() {
+  index = new Map();
+  if (!table) return;
+  const add = (k, i) => {
+    if (!k) return;
+    const a = index.get(k); if (a) { if (!a.includes(i)) a.push(i); } else index.set(k, [i]);
+  };
+  table.rows.forEach((row, i) => {
+    const cols = prefs.col >= 0 ? [prefs.col] : row.keys();
+    for (const c of cols) {
+      const raw = norm(row[c]);
+      if (!raw) continue;
+      add(raw, i);
+      const d = alnum(raw);
+      if (d.length >= 3) { add(d, i); add(stripZeros(d), i); }
+    }
+  });
+}
+
+function parseWorkbook(buf, name) {
+  const wb = XLSX.read(buf, { type: 'array' });
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '' });
+  if (!aoa.length) throw new Error('Таблица пустая');
+  const width = Math.max(...aoa.map(r => r.length));
+  const headers = Array.from({ length: width }, (_, i) => norm(aoa[0][i]) || 'Колонка ' + (i + 1));
+  const rows = aoa.slice(1).map(r => Array.from({ length: width }, (_, i) => norm(r[i])));
+  return { name, headers, rows: rows.filter(r => r.some(Boolean)) };
+}
+
+/* ---------- настройки ---------- */
+function fillSelects() {
+  const sc = $('selCol'), sb = $('selBc');
+  sc.innerHTML = '<option value="-1">Любая (искать по всей таблице)</option>';
+  sb.innerHTML = '<option value="-1">Найденный артикул</option>';
+  if (table) table.headers.forEach((h, i) => {
+    sc.add(new Option(h, i)); sb.add(new Option(h, i));
+  });
+  sc.value = prefs.col; sb.value = prefs.bc; $('selType').value = prefs.type;
+  $('fileInfo').textContent = table ? `${table.name} — строк: ${table.rows.length}` : 'Файл не загружен';
+}
+async function savePrefs() { await DB.set('prefs', prefs); }
+
+$('btnSettings').onclick = () => { fillSelects(); $('dlg').showModal(); };
+$('btnFile').onclick = () => $('file').click();
+$('file').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    table = parseWorkbook(await f.arrayBuffer(), f.name);
+    prefs.col = -1; prefs.bc = -1;
+    await DB.set('table', table); await savePrefs();
+    buildIndex(); fillSelects();
+    setStatus(`Таблица загружена: ${table.rows.length} строк.`);
+  } catch (err) { alert('Не удалось прочитать файл: ' + err.message); }
+  e.target.value = '';
+};
+$('selCol').onchange = async e => { prefs.col = +e.target.value; await savePrefs(); buildIndex(); };
+$('selBc').onchange = async e => { prefs.bc = +e.target.value; await savePrefs(); };
+$('selType').onchange = async e => { prefs.type = e.target.value; await savePrefs(); };
+
+function setStatus(t) { $('status').textContent = t; }
+
+/* ---------- штрихкод ---------- */
+function ean13Value(digits) {
+  let d = digits.replace(/\D/g, '');
+  if (d.length >= 13) return { v: d.slice(0, 13), note: d.length > 13 ? 'Для EAN-13 взяты первые 13 цифр.' : '' };
+  d = d.padStart(12, '0').slice(0, 12);
+  return { v: d, note: digits.replace(/\D/g, '').length < 12 ? 'Для EAN-13 номер дополнен нулями слева.' : '' };
+}
+function makeBarcode(value, type) {
+  const canvas = document.createElement('canvas');
+  let v = value, note = '';
+  if (type === 'EAN13') { const r = ean13Value(value); v = r.v; note = r.note; }
+  try {
+    JsBarcode(canvas, v, { format: type, width: 3, height: 110, margin: 14, displayValue: true, fontSize: 20, background: '#ffffff' });
+  } catch (e) {
+    // запасной вариант, если значение не подходит под выбранный тип
+    JsBarcode(canvas, v, { format: 'CODE128', width: 3, height: 110, margin: 14, displayValue: true, fontSize: 20, background: '#fff' });
+    note = 'Значение не подходит для выбранного типа — использован Code 128.';
+  }
+  return { url: canvas.toDataURL('image/png'), note, v };
+}
+
+/* ---------- показ результата ---------- */
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+let sheetOpen = false;
+
+function showResult(rowIdx, matchedKey) {
+  const row = table.rows[rowIdx];
+  const article = prefs.col >= 0 ? row[prefs.col] : matchedKey;
+  let bcVal = prefs.bc >= 0 ? row[prefs.bc] : article;
+  bcVal = norm(bcVal) || article;
+  const bc = makeBarcode(bcVal, prefs.type);
+  const details = table.headers.map((h, i) => row[i] ? `<tr><td>${esc(h)}</td><td>${esc(row[i])}</td></tr>` : '').join('');
+  $('sheet').innerHTML = `
+    <div class="sub">Найдено в таблице</div>
+    <h2>${esc(article)}</h2>
+    <div id="barcodeBox"><img alt="Штрихкод" src="${bc.url}"></div>
+    ${bc.note ? `<div class="warn">${esc(bc.note)}</div>` : ''}
+    <table>${details}</table>
+    <div class="row"><button id="btnClose" class="primary">Сканировать дальше</button></div>`;
+  openSheet();
+  $('btnClose').onclick = closeSheet;
+}
+function showMany(key, rows) {
+  $('sheet').innerHTML = `<div class="sub">Артикул «${esc(key)}» встречается в ${rows.length} строках — выберите:</div>
+    <div class="sugg">${rows.slice(0, 20).map(i => `<button data-i="${i}">${esc(table.rows[i].filter(Boolean).slice(0, 3).join(' · '))}</button>`).join('')}</div>
+    <div class="row" style="margin-top:12px"><button id="btnClose">Отмена</button></div>`;
+  openSheet();
+  $('sheet').querySelectorAll('button[data-i]').forEach(b => b.onclick = () => showResult(+b.dataset.i, key));
+  $('btnClose').onclick = closeSheet;
+}
+function showNotFound(seen, similar) {
+  $('sheet').innerHTML = `<div class="sub">Не найдено в таблице</div><h2>${esc(seen || '—')}</h2>
+    ${similar.length ? `<div class="sub">Возможно, это один из них:</div><div class="sugg">${similar.map(k => `<button data-k="${esc(k)}">${esc(k)}</button>`).join('')}</div>` : ''}
+    <div class="row" style="margin-top:12px"><button id="btnClose" class="primary">Закрыть</button></div>`;
+  openSheet();
+  $('sheet').querySelectorAll('button[data-k]').forEach(b => b.onclick = () => lookupExact(b.dataset.k));
+  $('btnClose').onclick = closeSheet;
+}
+function openSheet() { sheetOpen = true; $('sheet').classList.add('open'); $('sheet').scrollTop = 0; beep(); if (navigator.vibrate) navigator.vibrate(60); }
+function closeSheet() { sheetOpen = false; $('sheet').classList.remove('open'); lastKey = ''; }
+
+let actx;
+function beep() {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.frequency.value = 880; g.gain.value = 0.15; o.connect(g); g.connect(actx.destination);
+    o.start(); o.stop(actx.currentTime + 0.12);
+  } catch (_) {}
+}
+
+/* ---------- поиск ---------- */
+function lookupExact(key) {
+  key = alnum(key);
+  if (!table) { setStatus('Сначала загрузите Excel («Таблица»).'); return false; }
+  const rows = index.get(key) || index.get(stripZeros(key));
+  if (!rows) return false;
+  rows.length === 1 ? showResult(rows[0], key) : showMany(key, rows);
+  return true;
+}
+function similarKeys(cand, max = 5) {
+  const out = [];
+  for (const k of index.keys()) {
+    if (k.length < 4 || Math.abs(k.length - cand.length) > 1 || !/^[0-9A-Z]+$/.test(k)) continue;
+    if (editDist1(k, cand)) { out.push(k); if (out.length >= max) break; }
+  }
+  return out;
+}
+function editDist1(a, b) {          // отличаются не более чем одной заменой/вставкой/удалением
+  if (a === b) return false;
+  if (a.length === b.length) { let d = 0; for (let i = 0; i < a.length; i++) if (a[i] !== b[i] && ++d > 1) return false; return d === 1; }
+  if (a.length < b.length) [a, b] = [b, a];
+  let i = 0, j = 0, skipped = false;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { i++; j++; } else { if (skipped) return false; skipped = true; i++; }
+  }
+  return true;
+}
+$('btnManual').onclick = manualSearch;
+$('manual').addEventListener('keydown', e => { if (e.key === 'Enter') manualSearch(); });
+function manualSearch() {
+  const q = norm($('manual').value); if (!q) return;
+  if (!lookupExact(q)) showNotFound(q, similarKeys(alnum(q)));
+}
+
+/* ---------- камера ---------- */
+const video = $('video');
+let stream = null, track = null, scanning = false;
+
+async function startCamera() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    $('camMsg').textContent = 'Камера недоступна: откройте приложение по https:// адресу.'; return;
+  }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+    });
+  } catch (e) {
+    $('camMsg').textContent = 'Нет доступа к камере: ' + (e.message || e.name) + '. Разрешите камеру в настройках браузера.'; return;
+  }
+  video.srcObject = stream; await video.play().catch(() => {});
+  track = stream.getVideoTracks()[0];
+  $('camMsg').classList.add('hide');
+  // непрерывная автофокусировка и фонарик, если поддерживаются
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  if (caps.focusMode?.includes?.('continuous')) track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+  if (caps.torch) $('btnTorch').classList.remove('hide');
+  $('btnCam').textContent = 'Остановить камеру';
+  scanning = true; loadOcr().then(loop);
+}
+function stopCamera() {
+  scanning = false;
+  stream?.getTracks().forEach(t => t.stop()); stream = null; track = null; video.srcObject = null;
+  $('camMsg').classList.remove('hide'); $('camMsg').textContent = 'Камера выключена';
+  $('btnCam').textContent = 'Включить камеру'; $('btnTorch').classList.add('hide'); $('seen').textContent = '';
+}
+$('btnCam').onclick = () => stream ? stopCamera() : startCamera();
+let torchOn = false;
+$('btnTorch').onclick = async () => {
+  torchOn = !torchOn;
+  try { await track.applyConstraints({ advanced: [{ torch: torchOn }] }); } catch (_) { torchOn = false; }
+};
+
+/* ---------- распознавание ---------- */
+let worker = null, workerP = null;
+function loadOcr() {
+  if (workerP) return workerP;
+  setStatus('Загрузка модуля распознавания…');
+  const base = new URL('./', location.href).href;
+  workerP = Tesseract.createWorker('eng', 1, {
+    workerPath: base + 'worker.min.js', corePath: base, langPath: base, gzip: true, workerBlobURL: false
+  }).then(async w => {
+    await w.setParameters({ tessedit_char_whitelist: '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-/.', tessedit_pageseg_mode: '7', user_defined_dpi: '300' });
+    worker = w; setStatus('Наведите рамку на артикул (цифры/буквы).'); return w;
+  }).catch(e => { workerP = null; setStatus('Ошибка загрузки OCR: ' + e.message); throw e; });
+  return workerP;
+}
+
+const crop = document.createElement('canvas');
+function grabFrame() {
+  const vw = video.videoWidth, vh = video.videoHeight; if (!vw) return null;
+  const box = $('cam').getBoundingClientRect(), fr = $('frame').getBoundingClientRect();
+  const s = Math.max(box.width / vw, box.height / vh);
+  const ox = (box.width - vw * s) / 2, oy = (box.height - vh * s) / 2;
+  let sx = (fr.left - box.left - ox) / s, sy = (fr.top - box.top - oy) / s, sw = fr.width / s, sh = fr.height / s;
+  sx = Math.max(0, sx); sy = Math.max(0, sy); sw = Math.min(sw, vw - sx); sh = Math.min(sh, vh - sy);
+  const k = Math.min(1, 1400 / sw);                       // не раздуваем слишком большие кадры
+  crop.width = Math.round(sw * k); crop.height = Math.round(sh * k);
+  const ctx = crop.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, crop.width, crop.height);
+  // серый + растяжение контраста
+  const img = ctx.getImageData(0, 0, crop.width, crop.height), d = img.data;
+  let lo = 255, hi = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const g = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000; d[i] = g;
+    if (g < lo) lo = g; if (g > hi) hi = g;
+  }
+  const span = Math.max(40, hi - lo);
+  for (let i = 0; i < d.length; i += 4) { const g = Math.max(0, Math.min(255, (d[i] - lo) * 255 / span)); d[i] = d[i + 1] = d[i + 2] = g; }
+  ctx.putImageData(img, 0, 0);
+  return crop;
+}
+
+function candidatesFrom(text) {
+  const out = new Set();
+  const lines = text.split(/\n+/);
+  for (const ln of lines) {
+    const all = alnum(ln);
+    if (all.length >= 4) out.add(all);
+    (ln.match(/[A-Za-z0-9][A-Za-z0-9\-\/.]{3,}/g) || []).forEach(x => { const a = alnum(x); if (a.length >= 4) out.add(a); });
+  }
+  return [...out];
+}
+
+let lastKey = '', lastMiss = '', missCount = 0;
+async function loop() {
+  while (scanning) {
+    if (sheetOpen || !table || !worker) { await sleep(300); continue; }
+    const c = grabFrame(); if (!c) { await sleep(300); continue; }
+    try {
+      const { data } = await worker.recognize(c);
+      const cands = candidatesFrom(data.text || '');
+      $('seen').textContent = cands[0] || '';
+      let found = false;
+      for (const cand of cands) {
+        if (cand === lastKey) { found = true; break; }
+        if (index.has(cand) || index.has(stripZeros(cand))) { lastKey = cand; lookupExact(cand); found = true; break; }
+      }
+      if (!found && cands[0]) {
+        // стабильно читается число, которого нет в таблице → покажем похожие
+        if (cands[0] === lastMiss) { if (++missCount >= 3) { missCount = 0; lastMiss = ''; showNotFound(cands[0], similarKeys(cands[0])); } }
+        else { lastMiss = cands[0]; missCount = 1; }
+      }
+    } catch (e) { console.error(e); }
+    await sleep(150);
+  }
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* ---------- запуск ---------- */
+(async function init() {
+  try {
+    const [t, p] = await Promise.all([DB.get('table'), DB.get('prefs')]);
+    if (p) prefs = Object.assign(prefs, p);
+    if (t) { table = t; buildIndex(); setStatus(`Таблица: ${t.name} (${t.rows.length} строк). Включите камеру.`); }
+  } catch (e) { console.error(e); }
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.error);
+})();
