@@ -79,7 +79,8 @@
   </div>
 
   <div id="bar">
-    <div id="status">Загрузите Excel-файл (кнопка «Таблица»).</div>
+    <div id="status">Загрузка…</div>
+    <button id="btnBase" class="primary hide">⬇ Скачать базу</button>
     <div class="row">
       <button id="btnCam" class="primary">Включить камеру</button>
       <button id="btnTorch" class="hide">🔦 Фонарик</button>
@@ -97,8 +98,9 @@
   <form method="dialog" style="display:flex;flex-direction:column;gap:12px">
     <strong>Excel-таблица</strong>
     <div id="fileInfo" style="color:var(--muted);font-size:14px">Файл не загружен</div>
-    <input id="file" type="file" accept=".xlsx,.xls,.xlsm,.csv" class="hide">
-    <button type="button" id="btnFile" class="primary">Выбрать файл…</button>
+    <input id="file" type="file" accept=".xlsx,.xls,.xlsm,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" class="hide">
+    <button type="button" id="btnBaseAgain" class="primary">⬇ Скачать базу с сайта</button>
+    <button type="button" id="btnFile">Выбрать свой файл…</button>
     <div>
       <label class="small">Колонка с артикулом</label>
       <select id="selCol"></select>
@@ -106,6 +108,7 @@
     <div>
       <label class="small">Тип штрихкода</label>
       <select id="selType">
+        <option value="AUTO">Авто (EAN-13 / Code 128)</option>
         <option value="CODE128">Code 128 (любые цифры)</option>
         <option value="EAN13">EAN-13 (13 цифр)</option>
         <option value="CODE39">Code 39</option>

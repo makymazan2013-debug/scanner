@@ -30,7 +30,7 @@ const DB = {
 /* ---------- данные ---------- */
 // table = { name, headers:[...], rows:[[...]] }
 let table = null;
-let prefs = { col: -1, type: 'CODE128', bc: -1 };   // -1: «любая» / «артикул»
+let prefs = { col: -1, type: 'AUTO', bc: -1 };   // -1: «любая» / «артикул»
 let index = new Map();                              // ключ -> [номер строки]
 
 const norm = v => String(v ?? '').trim();
@@ -46,9 +46,8 @@ function buildIndex() {
     const a = index.get(k); if (a) { if (!a.includes(i)) a.push(i); } else index.set(k, [i]);
   };
   table.rows.forEach((row, i) => {
-    const cols = prefs.col >= 0 ? [prefs.col] : row.keys();
-    for (const c of cols) {
-      const raw = norm(row[c]);
+    const cols = prefs.col >= 0 ? [prefs.col] : [...row.keys()].filter(c => !/наимен|назван/i.test(table.headers[c]));
+    for (const raw of cols.flatMap(c => norm(row[c]).split(/[,;]+/).map(norm))) {
       if (!raw) continue;
       add(raw, i);
       const d = alnum(raw);
@@ -63,9 +62,43 @@ function parseWorkbook(buf, name) {
   const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '' });
   if (!aoa.length) throw new Error('Таблица пустая');
   const width = Math.max(...aoa.map(r => r.length));
-  const headers = Array.from({ length: width }, (_, i) => norm(aoa[0][i]) || 'Колонка ' + (i + 1));
-  const rows = aoa.slice(1).map(r => Array.from({ length: width }, (_, i) => norm(r[i])));
+  let head = aoa.slice(0, 20).findIndex(r => r.filter(c => /артикул|штрих|наимен|^код$/i.test(norm(c))).length >= 2);
+  if (head < 0) head = 0;
+  const headers = Array.from({ length: width }, (_, i) => norm(aoa[head][i]) || 'Колонка ' + (i + 1));
+  const rows = aoa.slice(head + 1).map(r => Array.from({ length: width }, (_, i) => norm(r[i])));
   return { name, headers, rows: rows.filter(r => r.some(Boolean)) };
+}
+
+/* ---------- встроенная база (base.bin) ---------- */
+async function decrypt(bytes, pass) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: bytes.slice(4, 20), iterations: 310000, hash: 'SHA-256' },
+    base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(20, 32) }, key, bytes.slice(32)));
+}
+let baseBusy = false;
+async function downloadBase() {
+  if (baseBusy) return;
+  baseBusy = true; $('btnBase').disabled = true;
+  try {
+    setStatus('Скачиваю базу…');
+    const res = await fetch('base.bin', { cache: 'no-store' });
+    if (!res.ok) throw new Error('файл базы не найден на сайте');
+    let bytes = new Uint8Array(await res.arrayBuffer());
+    if (String.fromCharCode(...bytes.slice(0, 4)) === 'ENC1') {
+      const pass = prompt('Пароль базы:'); if (!pass) throw new Error('пароль не введён');
+      try { bytes = await decrypt(bytes, pass.trim()); } catch (_) { throw new Error('неверный пароль'); }
+    }
+    setStatus('Распаковываю базу…');
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    table = await new Response(stream).json();
+    prefs.col = -1; prefs.bc = table.headers.findIndex(h => /штрих/i.test(h)); prefs.type = 'AUTO';
+    await DB.set('table', table); await savePrefs();
+    buildIndex(); fillSelects(); $('btnBase').classList.add('hide');
+    setStatus(`База загружена: ${table.rows.length} строк. Включите камеру.`);
+  } catch (e) {
+    setStatus('Базу скачать не удалось: ' + e.message); $('btnBase').classList.remove('hide');
+  } finally { baseBusy = false; $('btnBase').disabled = false; }
 }
 
 /* ---------- настройки ---------- */
@@ -81,13 +114,18 @@ function fillSelects() {
 }
 async function savePrefs() { await DB.set('prefs', prefs); }
 
+$('btnBase').onclick = downloadBase;
+$('btnBaseAgain').onclick = () => { $('dlg').close(); downloadBase(); };
 $('btnSettings').onclick = () => { fillSelects(); $('dlg').showModal(); };
 $('btnFile').onclick = () => $('file').click();
 $('file').onchange = async e => {
   const f = e.target.files[0]; if (!f) return;
   try {
-    table = parseWorkbook(await f.arrayBuffer(), f.name);
-    prefs.col = -1; prefs.bc = -1;
+    setStatus('Читаю файл… большая база может грузиться минуту, не закрывайте приложение.');
+    $('fileInfo').textContent = 'Читаю файл, подождите…';
+    const buf = await f.arrayBuffer(); await new Promise(r => setTimeout(r, 100));
+    table = parseWorkbook(buf, f.name);
+    prefs.col = -1; prefs.bc = table.headers.findIndex(h => /штрих/i.test(h)); prefs.type = 'AUTO';
     await DB.set('table', table); await savePrefs();
     buildIndex(); fillSelects();
     setStatus(`Таблица загружена: ${table.rows.length} строк.`);
@@ -107,7 +145,13 @@ function ean13Value(digits) {
   d = d.padStart(12, '0').slice(0, 12);
   return { v: d, note: digits.replace(/\D/g, '').length < 12 ? 'Для EAN-13 номер дополнен нулями слева.' : '' };
 }
+function eanOk(d) {
+  if (!/^(\d{8}|\d{13})$/.test(d)) return false;
+  const sum = [...d.slice(0, -1)].reverse().reduce((a, c, i) => a + c * (i % 2 ? 1 : 3), 0);
+  return (10 - sum % 10) % 10 === +d.slice(-1);
+}
 function makeBarcode(value, type) {
+  if (type === 'AUTO') type = !eanOk(value) ? 'CODE128' : value.length === 13 ? 'EAN13' : 'EAN8';
   const canvas = document.createElement('canvas');
   let v = value, note = '';
   if (type === 'EAN13') { const r = ean13Value(value); v = r.v; note = r.note; }
@@ -127,10 +171,11 @@ let sheetOpen = false;
 
 function showResult(rowIdx, matchedKey) {
   const row = table.rows[rowIdx];
-  const article = prefs.col >= 0 ? row[prefs.col] : matchedKey;
-  let bcVal = prefs.bc >= 0 ? row[prefs.bc] : article;
-  bcVal = norm(bcVal) || article;
-  const bc = makeBarcode(bcVal, prefs.type);
+  const artCol = prefs.col >= 0 ? prefs.col : table.headers.findIndex(h => /артикул/i.test(h));
+  const article = (artCol >= 0 && row[artCol]) || matchedKey;
+  const own = prefs.bc >= 0 ? norm(row[prefs.bc]).split(/[,;]+/)[0].trim() : '';
+  const bc = makeBarcode(own || article, prefs.type);
+  if (prefs.bc >= 0 && !own) bc.note = 'В базе нет штрихкода для этой позиции — сделан из артикула.';
   const details = table.headers.map((h, i) => row[i] ? `<tr><td>${esc(h)}</td><td>${esc(row[i])}</td></tr>` : '').join('');
   $('sheet').innerHTML = `
     <div class="sub">Найдено в таблице</div>
@@ -144,7 +189,7 @@ function showResult(rowIdx, matchedKey) {
 }
 function showMany(key, rows) {
   $('sheet').innerHTML = `<div class="sub">Артикул «${esc(key)}» встречается в ${rows.length} строках — выберите:</div>
-    <div class="sugg">${rows.slice(0, 20).map(i => `<button data-i="${i}">${esc(table.rows[i].filter(Boolean).slice(0, 3).join(' · '))}</button>`).join('')}</div>
+    <div class="sugg">${rows.slice(0, 20).map(i => `<button data-i="${i}">${esc(table.rows[i].filter(Boolean).slice(0, 4).join(' · '))}</button>`).join('')}</div>
     <div class="row" style="margin-top:12px"><button id="btnClose">Отмена</button></div>`;
   openSheet();
   $('sheet').querySelectorAll('button[data-i]').forEach(b => b.onclick = () => showResult(+b.dataset.i, key));
@@ -334,5 +379,6 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     if (p) prefs = Object.assign(prefs, p);
     if (t) { table = t; buildIndex(); setStatus(`Таблица: ${t.name} (${t.rows.length} строк). Включите камеру.`); }
   } catch (e) { console.error(e); }
+  if (!table) downloadBase();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.error);
 })();
